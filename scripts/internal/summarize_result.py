@@ -17,8 +17,10 @@ Rules:
   * The Generalization section additionally lists each of the 12 tasks as
     separate 25-episode standard and `_random` rows. This is extra output
     only and does not change the merged 50-episode scores used elsewhere.
-  * A cell is filled only when the required episode count is present in JSON
-    (50 for standalone, 25+25 for paired); otherwise the cell stays blank.
+  * A cell is filled from the episodes that exist, capped at 50 for a
+    standalone task and 25 for each half of a paired task. The displayed
+    rate includes the episode count. A paired task with only one half still
+    gets a score from that half.
   * Each policy table lists seeds 0, 1, 2; incomplete cells are left blank.
   * The overview table lists every policy with at least one completed
     (task, seed) cell. Progress = completed cells / 126 (42 tasks x 3 seeds).
@@ -352,12 +354,12 @@ def main():
     # gen_split[policy][task][seed] = {"base": (sr, score), "random": (sr, score)}
     gen_split = {policy: {} for policy in policy_seeds}
 
-    def record(policy, task, seed, sr, score):
-        data.setdefault(policy, {}).setdefault(task, {})[seed] = (sr, score)
+    def record(policy, task, seed, sr, score, count):
+        data.setdefault(policy, {}).setdefault(task, {})[seed] = (sr, score, count)
 
-    def record_gen_half(policy, task, seed, half, sr, score):
+    def record_gen_half(policy, task, seed, half, sr, score, count):
         gen_split.setdefault(policy, {}).setdefault(task, {}).setdefault(seed, {})[half] = (
-            sr, score
+            sr, score, count
         )
 
     for task in ALL_TASKS:
@@ -367,29 +369,27 @@ def main():
             rand_scan = scan_task(random_of[task])
             for key in sorted(set(base_scan) | set(rand_scan)):
                 policy, _embodiment, seed = key
-                base_e = base_scan.get(key, [])
-                rand_e = rand_scan.get(key, [])
-                if len(base_e) >= PAIRED_HALF_EPISODES:
-                    _, base_sr, base_score = stats(base_e[:PAIRED_HALF_EPISODES])
-                    record_gen_half(policy, task, seed, "base", base_sr, base_score)
-                if len(rand_e) >= PAIRED_HALF_EPISODES:
-                    _, rand_sr, rand_score = stats(rand_e[:PAIRED_HALF_EPISODES])
-                    record_gen_half(policy, task, seed, "random", rand_sr, rand_score)
-                if (len(base_e) < PAIRED_HALF_EPISODES
-                        or len(rand_e) < PAIRED_HALF_EPISODES):
+                base_e = base_scan.get(key, [])[:PAIRED_HALF_EPISODES]
+                rand_e = rand_scan.get(key, [])[:PAIRED_HALF_EPISODES]
+                if base_e:
+                    _, base_sr, base_score = stats(base_e)
+                    record_gen_half(policy, task, seed, "base", base_sr, base_score, len(base_e))
+                if rand_e:
+                    _, rand_sr, rand_score = stats(rand_e)
+                    record_gen_half(policy, task, seed, "random", rand_sr, rand_score, len(rand_e))
+                merged = base_e + rand_e
+                if not merged:
                     continue
-                merged = (base_e[:PAIRED_HALF_EPISODES]
-                          + rand_e[:PAIRED_HALF_EPISODES])
                 _, sr, score = stats(merged)
-                record(policy, task, seed, sr, score)
+                record(policy, task, seed, sr, score, len(merged))
         else:
             for key in sorted(base_scan):
-                entries = base_scan[key]
-                if len(entries) < STANDALONE_EPISODES:
+                entries = base_scan[key][:STANDALONE_EPISODES]
+                if not entries:
                     continue
-                _, sr, score = stats(entries[:STANDALONE_EPISODES])
+                _, sr, score = stats(entries)
                 policy, _embodiment, seed = key
-                record(policy, task, seed, sr, score)
+                record(policy, task, seed, sr, score, len(entries))
 
     media_checks = collect_result_video_checks(random_of)
     write_markdown(data, gen_split)
@@ -435,8 +435,8 @@ def task_seed_means(task_data, seeds):
         values = [task_data[seed] for seed in seeds]
     except KeyError:
         return None
-    srs = [sr for sr, _ in values]
-    scores = [sc for _, sc in values]
+    srs = [sr for sr, sc, *_ in values]
+    scores = [sc for sr, sc, *_ in values]
     return sum(srs) / len(srs), sum(scores) / len(scores)
 
 
@@ -445,8 +445,8 @@ def task_partial_means(task_data, seeds):
     values = [task_data[seed] for seed in seeds if seed in task_data]
     if not values:
         return None
-    srs = [sr for sr, _ in values]
-    scores = [sc for _, sc in values]
+    srs = [sr for sr, sc, *_ in values]
+    scores = [sc for sr, sc, *_ in values]
     return sum(srs) / len(srs), sum(scores) / len(scores)
 
 
@@ -519,7 +519,7 @@ def dimension_seed_value(policy_data, tasks, seed):
     for task in tasks:
         task_data = policy_data.get(task, {})
         if seed in task_data:
-            sr, score = task_data[seed]
+            sr, score, *_ = task_data[seed]
             srs.append(sr)
             scores.append(score)
     if not srs:
@@ -601,7 +601,7 @@ def gen_half_seed_value(policy_gen_data, half, seed):
         seed_data = policy_gen_data.get(task, {}).get(seed, {})
         if half not in seed_data:
             continue
-        sr, score = seed_data[half]
+        sr, score, *_ = seed_data[half]
         srs.append(sr)
         scores.append(score)
     if not srs:
@@ -690,7 +690,7 @@ def _gen_split_seed_means(policy_task_data, seed, tasks):
     for task in tasks:
         task_data = policy_task_data.get(task, {})
         if seed in task_data:
-            sr, score = task_data[seed]
+            sr, score, *_ = task_data[seed]
             srs.append(sr)
             scores.append(score)
     if not srs:
@@ -831,7 +831,7 @@ def seed_column_means(policy_data, seed):
     for task in ALL_TASKS:
         task_data = policy_data.get(task, {})
         if seed in task_data:
-            sr, score = task_data[seed]
+            sr, score, *_ = task_data[seed]
             srs.append(sr)
             scores.append(score)
     if not srs:
@@ -846,15 +846,16 @@ def format_task_row(task, task_data):
     scores = []
     for seed in EXPECTED_SEEDS:
         if seed in task_data:
-            sr, score = task_data[seed]
-            cells.append(f"{sr:.0f}")
+            sr, score, *rest = task_data[seed]
+            count = rest[0] if rest else None
+            cells.append(f"{sr:.0f}" if count is None else f"{sr:.0f} ({count})")
             cells.append(f"{score:.2f}")
             srs.append(sr)
             scores.append(score)
         else:
             cells.append("")
             cells.append("")
-    if len(srs) == len(EXPECTED_SEEDS):
+    if srs:
         cells.append(mean_with_spread(srs, integer=True))
         cells.append(mean_with_spread(scores))
     else:
@@ -938,7 +939,14 @@ def print_result_video_check(checks):
 
 
 def write_markdown(data, gen_split):
-    lines = ["# RoboDojo Evaluation Summary", ""]
+    lines = [
+        "# RoboDojo Evaluation Summary",
+        "",
+        "Each rate uses the episodes recorded so far, capped at 50 for a standalone task "
+        "and 25 for each half of a generalization task. The number in parentheses is that "
+        "episode count. Tasks are weighted equally in the average row.",
+        "",
+    ]
     lines += build_overview(data)
     lines += build_generalization_split(gen_split)
 

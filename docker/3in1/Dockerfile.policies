@@ -1,0 +1,287 @@
+# robodojo:cuda12.8 plus policy conda envs, policy sources, and the current XPolicyLab tree.
+#
+#   /workspace/starVLA   git clone https://github.com/starVLA/starVLA.git
+#                        editable install in conda env starVLA
+#   /workspace/vpp2      git clone https://github.com/roboterax/video-prediction-policy-2.git
+#                        editable install in conda env vpp2
+#   /workspace/openwam   git clone https://github.com/xiaoxiao-miao/OpenWAM.git
+#                        editable install in conda env openwam
+#   /opt/LIBERO          git clone https://github.com/Lifelong-Robot-Learning/LIBERO.git
+#                        editable install in conda env openwam
+#   /workspace/RoboDojo  simulator tree; XPolicyLab/policy/starVLA/source_starvla
+#                        stays as copied from XPolicyLab
+#
+#   starVLA  Python 3.10, torch 2.6.0+cu124, Qwen3.5 pins
+#   vpp2     Python 3.10, torch 2.11.0+cu130, torchvision 0.26.0+cu130
+#   openwam  Python 3.12, torch 2.11.0+cu130, uv.lock extras train/pretrain/eval
+#            plus LIBERO simulator packages
+#
+# The RoboDojo conda env already in the base image is left as-is.
+# Platform variables are baked at build time, the same way
+# DockerSpaces/steps_to_go/1_build_image.sh selects platforms/*.env.
+# SSH does not run ENTRYPOINT. Login shells source /opt/robodojo/init_env.sh.
+#
+#   PLATFORM=datacanvas bash docker/3in1/build_policies_image.sh
+#   PLATFORM=local      bash docker/3in1/build_policies_image.sh
+
+ARG BASE_IMAGE=robodojo:cuda12.8
+FROM ${BASE_IMAGE}
+
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG TORCH_CU124_INDEX=https://download.pytorch.org/whl/cu124
+ARG TORCH_CU130_INDEX=https://download.pytorch.org/whl/cu130
+ARG FLASH_ATTN_WHEEL=https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl
+ARG CAUSAL_CONV1D_WHEEL=https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.5.0.post8/causal_conv1d-1.5.0.post8+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl
+
+ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    ASSETS_LINK_TARGET=/root/nas/external/cache/robodojo_assets_repo/Assets
+
+SHELL ["/bin/bash", "-c"]
+
+COPY starvla-requirements.txt qwen35-requirements.txt vpp2-requirements.txt vpp2-constraints.txt verify_starvla.py verify_vpp2.py /opt/robodojo-policy-envs/
+
+# Wheel CUDA libs must come before the image's CUDA 12.8 toolkit on LD_LIBRARY_PATH.
+RUN cat > /usr/local/bin/conda-prefer-nvidia-wheels.sh <<'EOF'
+#!/bin/bash
+prefix="${CONDA_PREFIX:-}"
+if [ -z "${prefix}" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+pyver="$(${prefix}/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+nvidia_root="${prefix}/lib/python${pyver}/site-packages/nvidia"
+if [ ! -d "${nvidia_root}" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+libs=""
+for libdir in "${nvidia_root}"/*/lib; do
+    [ -d "${libdir}" ] || continue
+    libs="${libs:+${libs}:}${libdir}"
+done
+if [ -n "${libs}" ]; then
+    export LD_LIBRARY_PATH="${libs}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+EOF
+RUN chmod +x /usr/local/bin/conda-prefer-nvidia-wheels.sh
+
+RUN conda create -n starVLA python=3.10 -y && conda clean -afy
+
+RUN conda run --no-capture-output -n starVLA python -m pip install --upgrade pip && \
+    conda run --no-capture-output -n starVLA python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        -r /opt/robodojo-policy-envs/starvla-requirements.txt && \
+    conda run --no-capture-output -n starVLA python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        "${CAUSAL_CONV1D_WHEEL}" && \
+    conda run --no-capture-output -n starVLA python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        -r /opt/robodojo-policy-envs/qwen35-requirements.txt && \
+    conda run --no-capture-output -n starVLA python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        torch==2.6.0 torchvision==0.21.0 --index-url "${TORCH_CU124_INDEX}" && \
+    conda run --no-capture-output -n starVLA python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        "triton==3.2.0" "transformers==5.3.0" && \
+    conda run --no-capture-output -n starVLA python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        "${FLASH_ATTN_WHEEL}" && \
+    conda run --no-capture-output -n starVLA python /opt/robodojo-policy-envs/verify_starvla.py
+
+RUN mkdir -p /root/miniconda3/envs/starVLA/etc/conda/activate.d && \
+    cp /usr/local/bin/conda-prefer-nvidia-wheels.sh /root/miniconda3/envs/starVLA/etc/conda/activate.d/cuda-libs.sh
+
+RUN conda create -n vpp2 python=3.10 -y && conda clean -afy
+
+RUN conda run --no-capture-output -n vpp2 python -m pip install --upgrade pip && \
+    conda run --no-capture-output -n vpp2 python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        torch==2.11.0 torchvision==0.26.0 --index-url "${TORCH_CU130_INDEX}" && \
+    conda run --no-capture-output -n vpp2 python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        -r /opt/robodojo-policy-envs/vpp2-requirements.txt \
+        -c /opt/robodojo-policy-envs/vpp2-constraints.txt \
+        --extra-index-url "${TORCH_CU130_INDEX}" && \
+    conda run --no-capture-output -n vpp2 python /opt/robodojo-policy-envs/verify_vpp2.py
+
+RUN mkdir -p /root/miniconda3/envs/vpp2/etc/conda/activate.d && \
+    cp /usr/local/bin/conda-prefer-nvidia-wheels.sh /root/miniconda3/envs/vpp2/etc/conda/activate.d/cuda-libs.sh
+
+ARG STARVLA_GIT=https://github.com/starVLA/starVLA.git
+ARG VPP2_GIT=https://github.com/roboterax/video-prediction-policy-2.git
+RUN GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 "${STARVLA_GIT}" /workspace/starVLA \
+    && GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 "${VPP2_GIT}" /workspace/vpp2 \
+    && git -C /workspace/starVLA rev-parse HEAD \
+    && git -C /workspace/vpp2 rev-parse HEAD
+
+COPY --from=xpolicylab . /workspace/RoboDojo/XPolicyLab/
+
+# Keep XPolicyLab/policy/starVLA/source_starvla as shipped by that repo.
+# /workspace/starVLA is a separate clone of the upstream starVLA remote.
+RUN find /workspace/RoboDojo/XPolicyLab -name .git -prune -exec rm -rf {} + && \
+    test ! -L /workspace/RoboDojo/XPolicyLab/policy/starVLA/source_starvla && \
+    test -d /workspace/RoboDojo/XPolicyLab/policy/starVLA/source_starvla && \
+    ln -sfn "${ASSETS_LINK_TARGET}" /workspace/RoboDojo/Assets && \
+    conda run --no-capture-output -n starVLA python -m pip install --no-cache-dir --no-deps \
+        -e /workspace/starVLA && \
+    conda run --no-capture-output -n vpp2 python -m pip install --no-cache-dir --no-deps \
+        -e /workspace/vpp2 && \
+    test -d /workspace/RoboDojo/XPolicyLab/policy/LeRobotBridge && \
+    conda run --no-capture-output -n starVLA python -c "import starVLA; print('starVLA import ok', starVLA.__file__)" && \
+    conda run --no-capture-output -n vpp2 python -c "import vpp2; print('vpp2 import ok', vpp2.__file__)"
+
+# XPolicyLab eval imports h5py and msgpack_numpy from the policy env.
+RUN for env in starVLA vpp2; do \
+        conda run --no-capture-output -n "${env}" python -m pip install --no-cache-dir \
+            --timeout 300 --retries 10 \
+            'h5py>=3.8' 'msgpack-numpy>=0.4.8' && \
+        conda run --no-capture-output -n "${env}" python -c \
+            "import h5py, msgpack_numpy; print('${env}', 'h5py', h5py.__version__, msgpack_numpy.__file__)"; \
+    done
+
+COPY --from=platforms datacanvas.env local.env /opt/robodojo-platforms/
+COPY --from=scripts entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --from=scripts init_env.sh /opt/robodojo/init_env.sh
+
+# Selected by build_policies_image.sh from docker/3in1/platforms/${PLATFORM}.env.
+ARG PLATFORM=datacanvas
+ARG PROJECT_NAME=robodojo
+ARG STORAGE_MOUNT_ROOT=/root/nas/external
+ARG CONDA_ROOT=/root/miniconda3
+ARG ASSETS_LINK_TARGET=/root/nas/external/cache/robodojo_assets_repo/Assets
+ARG HF_HUB_OFFLINE=0
+ARG TRANSFORMERS_OFFLINE=0
+ARG HF_DATASETS_OFFLINE=0
+ENV PLATFORM=${PLATFORM} \
+    PROJECT_NAME=${PROJECT_NAME} \
+    STORAGE_MOUNT_ROOT=${STORAGE_MOUNT_ROOT} \
+    CONDA_ROOT=${CONDA_ROOT} \
+    ASSETS_LINK_TARGET=${ASSETS_LINK_TARGET} \
+    HF_HUB_OFFLINE=${HF_HUB_OFFLINE} \
+    TRANSFORMERS_OFFLINE=${TRANSFORMERS_OFFLINE} \
+    HF_DATASETS_OFFLINE=${HF_DATASETS_OFFLINE}
+
+RUN chmod +x /usr/local/bin/entrypoint.sh /opt/robodojo/init_env.sh \
+    && printf '\n# robodojo platform env (SSH and interactive shells)\n[ -f /opt/robodojo/init_env.sh ] && . /opt/robodojo/init_env.sh\n' >> /etc/bash.bashrc \
+    && printf '[ -f /opt/robodojo/init_env.sh ] && . /opt/robodojo/init_env.sh\n' > /etc/profile.d/robodojo.sh
+
+# OpenWAM runtime aligned with stanford-openwam-gpu:cu128-v2.0-datacanvas.
+# Source is a separate clone; Wan2.2 is not installed.
+RUN apt-get update && apt-get install -y --no-install-recommends tmux \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY verify_openwam.py /opt/robodojo-policy-envs/verify_openwam.py
+
+ARG OPENWAM_GIT=https://github.com/xiaoxiao-miao/OpenWAM.git
+ARG OPENWAM_REV=bc1de51ddb677bb68c44a704f7963519a85eaeab
+RUN GIT_LFS_SKIP_SMUDGE=1 git clone "${OPENWAM_GIT}" /workspace/openwam \
+    && git -C /workspace/openwam checkout --detach "${OPENWAM_REV}" \
+    && test "$(git -C /workspace/openwam rev-parse HEAD)" = "${OPENWAM_REV}" \
+    && test -f /workspace/openwam/uv.lock \
+    && test -f /workspace/openwam/pyproject.toml \
+    && git -C /workspace/openwam rev-parse HEAD
+
+RUN conda create -n openwam python=3.12 -y && conda clean -afy
+
+RUN conda run --no-capture-output -n openwam python -m pip install --upgrade pip && \
+    conda run --no-capture-output -n openwam python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        'uv>=0.9'
+
+WORKDIR /workspace/openwam
+RUN conda run --no-capture-output -n openwam bash -c '\
+        export UV_PROJECT_ENVIRONMENT=/root/miniconda3/envs/openwam \
+            UV_LINK_MODE=copy \
+            UV_PYTHON=/root/miniconda3/envs/openwam/bin/python && \
+        uv sync --frozen --no-dev --extra train --extra pretrain --extra eval \
+    ' && \
+    conda run --no-capture-output -n openwam python /opt/robodojo-policy-envs/verify_openwam.py && \
+    conda run --no-capture-output -n openwam openwam-train --help >/dev/null && \
+    conda run --no-capture-output -n openwam openwam-eval --help >/dev/null
+
+RUN mkdir -p /root/miniconda3/envs/openwam/etc/conda/activate.d && \
+    cp /usr/local/bin/conda-prefer-nvidia-wheels.sh /root/miniconda3/envs/openwam/etc/conda/activate.d/cuda-libs.sh
+
+# LIBERO runtime from DockerSpaces/docker/Dockerfile.openwam-libero.
+# Keep /workspace/openwam; install simulator packages into conda env openwam.
+RUN apt-get update --error-on=any \
+    && apt-get install -y --no-install-recommends \
+        rsync curl git ffmpeg tmux \
+        libegl1 libgl1 libglib2.0-0 libosmesa6 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY verify_libero.py /opt/robodojo-policy-envs/verify_libero.py
+
+RUN printf '%s\n' \
+        'torch==2.11.0+cu130' \
+        'transformers==5.10.4' \
+        'diffusers==0.37.1' \
+        'accelerate==1.13.0' \
+        > /tmp/keep-train-stack.txt \
+    && conda run --no-capture-output -n openwam python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        -c /tmp/keep-train-stack.txt \
+        'bddl==1.0.1' \
+        'gym==0.25.2' \
+        'robosuite==1.4.0' \
+        'hydra-core>=1.3.4' \
+        'cloudpickle>=3.1.2' \
+        'easydict>=1.13' \
+        'future>=1.0.0' \
+        'termcolor>=3.3.0' \
+        'mujoco==3.6.0' \
+    && conda run --no-capture-output -n openwam python -c \
+        "import torch; assert torch.__version__ == '2.11.0+cu130', torch.__version__"
+
+ARG LIBERO_GIT=https://github.com/Lifelong-Robot-Learning/LIBERO.git
+RUN git clone "${LIBERO_GIT}" /opt/LIBERO \
+    && touch /opt/LIBERO/libero/__init__.py \
+    && conda run --no-capture-output -n openwam python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        -c /tmp/keep-train-stack.txt -e /opt/LIBERO \
+    && git -C /opt/LIBERO rev-parse HEAD > /opt/LIBERO/.image-revision \
+    && conda run --no-capture-output -n openwam python -c \
+        "import torch; assert torch.__version__ == '2.11.0+cu130', torch.__version__" \
+    && rm -f /tmp/keep-train-stack.txt
+
+RUN mkdir -p /root/.libero \
+    && cat > /root/.libero/config.yaml <<'EOF'
+benchmark_root: /opt/LIBERO/libero/libero
+bddl_files:    /opt/LIBERO/libero/libero/bddl_files
+init_states:   /opt/LIBERO/libero/libero/init_files
+datasets:      /opt/LIBERO/libero/datasets
+assets:        /opt/LIBERO/libero/libero/assets
+EOF
+
+ENV MUJOCO_GL=egl
+
+RUN conda run --no-capture-output -n openwam python /opt/robodojo-policy-envs/verify_libero.py && \
+    conda run --no-capture-output -n openwam openwam-train --help >/dev/null && \
+    conda run --no-capture-output -n openwam python -c "import av, imageio, pyarrow; print('train deps ok')" && \
+    git -C /workspace/openwam rev-parse --is-inside-work-tree
+
+# XPolicyLab eval client/server deps from XPolicyLab/pyproject.toml.
+COPY verify_xpl_deps.py /opt/robodojo-policy-envs/verify_xpl_deps.py
+RUN printf '%s\n' \
+        'torch==2.11.0+cu130' \
+        'transformers==5.10.4' \
+        'diffusers==0.37.1' \
+        'accelerate==1.13.0' \
+        'numpy==2.4.3' \
+        > /tmp/keep-train-stack.txt \
+    && conda run --no-capture-output -n openwam python -m pip install --no-cache-dir \
+        --timeout 300 --retries 10 \
+        -c /tmp/keep-train-stack.txt \
+        'numpy>=1.23' \
+        'pyyaml>=6' \
+        'opencv-python-headless>=4.8' \
+        'h5py>=3.8' \
+        'websockets>=14.0' \
+        'msgpack>=1.0.8' \
+        'msgpack-numpy>=0.4.8' \
+        'pydantic>=2.5' \
+    && rm -f /tmp/keep-train-stack.txt \
+    && conda run --no-capture-output -n openwam python /opt/robodojo-policy-envs/verify_openwam.py \
+    && conda run --no-capture-output -n openwam python /opt/robodojo-policy-envs/verify_libero.py \
+    && conda run --no-capture-output -n openwam python /opt/robodojo-policy-envs/verify_xpl_deps.py
+
+WORKDIR /workspace/RoboDojo
